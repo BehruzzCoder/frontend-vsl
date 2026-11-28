@@ -126,7 +126,7 @@ src="https://www.facebook.com/tr?id=2282094325980827&ev=PageView&noscript=1"
           <div class="step" data-s="2"><h3>Telefon raqamingizni kiriting</h3>
             <div class="f" data-f="phone"><input type="tel" id="phone" placeholder="+998 XX XXX XX XX" inputmode="numeric" autocomplete="tel" aria-label="Telefon raqam"><div class="msg">To‘liq raqam kiriting: +998 XX XXX XX XX</div></div></div>
         </div>
-        <div class="hp" aria-hidden="true"><label>Website<input type="text" id="website" tabindex="-1" autocomplete="off"></label></div>
+        <div class="hp" aria-hidden="true"><label>Leave empty<input type="text" id="hpf" name="hpf" tabindex="-1" autocomplete="off"></label></div>
         <div class="nav" id="nav"><button type="button" class="btn ghost" id="back">← Ortga</button><button type="submit" class="btn" id="next"><span class="spin"></span><span class="bt" id="nextT">Davom etish</span></button></div>
         <p class="note" id="cnote">“Arizani yuborish” tugmasini bosish orqali shaxsiy ma’lumotlaringizni qayta ishlashga rozilik bildirasiz.</p>
       </form>
@@ -149,10 +149,11 @@ src="https://www.facebook.com/tr?id=2282094325980827&ev=PageView&noscript=1"
 <script>
 /* ======================= KONFIGURATSIYA ======================= */
 const CONFIG = {
-  GOOGLE_SCRIPT_URL: "https://script.google.com/macros/s/AKfycbxu2HHyveSc4m_EMzVEaEzKygfuDbElRPbT01hx04UzOJ7WiN_zFpngWfB02fZO71j9IA/exec",
+  GOOGLE_SCRIPT_URL: "https://script.google.com/macros/s/AKfycbxh9HO0bG-q4IAk2nXqYuELMBQiODNWLMb7cU9ZR9DqeAMxd-tEsPVW0cI2K4Uk2lUk8Q/exec",
   DEBUG_MODE: /[?&]debug=1/.test(location.search),   // sahifa manzili oxiriga ?debug=1 qo‘shsangiz, xato sababi ko‘rinadi
   MIN_FILL_SECONDS: 5,      // botlardan himoya
-  TIMEOUT_MS: 25000,
+  TIMEOUT_MS: 20000,       // bitta urinish uchun kutish
+  ATTEMPTS: 3,             // server javob bermasa, avtomatik qayta urinish soni
   DRAFT_HOURS: 24
 };
 /* ============================================================== */
@@ -238,13 +239,15 @@ Q.forEach((q, i) => { if (!q.o) return;
     q.o.map(t => `<label class="opt"><input type="radio" name="${q.k}" value="${esc(t)}"><span>${esc(t)}</span></label>`).join("")
   }</div><div class="msg">Variantni tanlang.</div></div></div>`);
 });
-$("#steps").addEventListener("change", e => {
-  const r = e.target; if (r.type !== "radio") return;
+$("#steps").addEventListener("click", e => {
+  const r = e.target; if (r.type !== "radio" || !r.checked) return;
   const k = r.name, q = Q[KEYS.indexOf(k)];
+  if (KEYS.indexOf(k) + 1 !== step) return;
   S[k] = r.value; setErr(k, false);
   if (!q.ok(r.value)) { reject(k); return; }
   saveDraft();
-  if (k !== "duration") setTimeout(() => go(step + 1, true), 220);   // oxirgi savoldan keyin "Arizani yuborish" bosiladi
+  const from = step;
+  if (k !== "duration") setTimeout(() => { if (step === from) go(from + 1, true); }, 220);   // oxirgi savoldan keyin "Arizani yuborish" bosiladi
 });
 function syncUI() {
   $("#name").value = S.name; $("#phone").value = S.phone;
@@ -265,7 +268,13 @@ ph.addEventListener("blur", () => { if (digits(ph.value).length <= 3) { ph.value
 $("#name").addEventListener("input", e => { S.name = e.target.value; setErr("name", false); saveDraft(); });
 
 /* ---- Bosqichlar ---- */
+let warmed = false;
+function warmUp() {   // Apps Script "sovuq" bo‘lsa, birinchi so‘rov sekin yoki xato bo‘lishi mumkin: oldindan uyg‘otamiz
+  if (warmed) return; warmed = true;
+  try { fetch(CONFIG.GOOGLE_SCRIPT_URL + "?ping=1", { mode: "no-cors", cache: "no-store" }).catch(() => {}); } catch (e) {}
+}
 function render() {
+  if (step >= 3) warmUp();
   $$(".step").forEach(s => s.classList.toggle("act", +s.dataset.s === step));
   $$(".prog .bars i").forEach((b, i) => b.classList.toggle("on", i < step));
   $("#plabel").textContent = `${step}-savol, jami ${N} ta`;
@@ -312,7 +321,7 @@ async function submit() {
   const bad = KEYS.findIndex(k => !passes(k)); if (bad >= 0) { go(bad + 1, true); return; }
   if (sentBefore(S.phone)) { showAlert("Bu telefon raqamdan ariza allaqachon yuborilgan. Mutaxassislarimiz siz bilan bog‘lanishadi."); return; }
   // Bot himoyasi: yashirin maydon to‘ldirilgan yoki juda tez yuborilgan bo‘lsa — jimgina e’tiborsiz qoldiriladi
-  if ($("#website").value || (Date.now() - t0) / 1000 < CONFIG.MIN_FILL_SECONDS) { log("bot gumoni"); showSuccess(); return; }
+  if ($("#hpf").value || (Date.now() - t0) / 1000 < CONFIG.MIN_FILL_SECONDS) { log("bot gumoni"); showSuccess(); return; }
   busy = true; $("#next").disabled = true; $("#next").classList.add("loading"); hideAlert();
   subId = subId || (Date.now().toString(36) + Math.random().toString(36).slice(2, 8));
   const payload = {
@@ -322,26 +331,36 @@ async function submit() {
     userAgent: navigator.userAgent, fillSeconds: Math.round((Date.now() - t0) / 1000), ...TRK.u
   };
   log("payload", payload);
-  const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), CONFIG.TIMEOUT_MS);
+  let outcome = "", lastErr = "";
   try {
-    const res = await fetch(CONFIG.GOOGLE_SCRIPT_URL, {
-      method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: JSON.stringify(payload), signal: ctl.signal
-    });
-    let raw = "", j = null;
-    try { raw = await res.text(); j = JSON.parse(raw); } catch (e) {}
-    log("javob", res.status, raw.slice(0, 300));
-    if (j && j.code === "DUPLICATE") { markSent(S.phone); showSuccess(); return; }
-    if (!res.ok || !j || j.ok !== true) throw new Error("server " + res.status + " | " + (j ? (j.code || "") + " " + (j.detail || j.error || "") : "JSON emas: " + raw.slice(0, 120)));
-    markSent(S.phone);
-    trackLead();            // faqat muvaffaqiyatli yuborilgandan keyin
-    showSuccess();
-  } catch (err) {
-    log("xato", err);
-    console.error("Yuborish xatosi:", err);
-    const base = err.name === "AbortError" ? "Server javob bermadi. Internetni tekshirib, qayta urinib ko‘ring." : "Arizani yuborib bo‘lmadi. Birozdan so‘ng qayta urinib ko‘ring.";
-    showAlert(CONFIG.DEBUG_MODE ? base + " [" + (err.message || err) + "]" : base);
+    for (let a = 1; a <= CONFIG.ATTEMPTS && !outcome; a++) {
+      const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), CONFIG.TIMEOUT_MS);
+      try {
+        const res = await fetch(CONFIG.GOOGLE_SCRIPT_URL, {
+          method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: JSON.stringify(payload), signal: ctl.signal
+        });
+        let raw = "", j = null;
+        try { raw = await res.text(); j = JSON.parse(raw); } catch (e) {}
+        log("urinish " + a, res.status, raw.slice(0, 300));
+        if (j && j.code === "DUPLICATE") outcome = "dup";
+        else if (res.ok && j && j.ok === true) outcome = "ok";          // ALREADY_SAVED ham shu yerga tushadi
+        else if (j && j.code === "BAD_DATA") { outcome = "bad"; lastErr = j.detail || "BAD_DATA"; }
+        else lastErr = "server " + res.status + " | " + (j ? (j.code || "") + " " + (j.detail || j.error || "") : "JSON emas: " + raw.slice(0, 120));
+      } catch (err) {
+        lastErr = err.name === "AbortError" ? "timeout" : String(err && err.message || err);
+        log("xato " + a, err);
+      } finally { clearTimeout(to); }
+      if (!outcome && a < CONFIG.ATTEMPTS) await new Promise(r => setTimeout(r, 1200 * a));
+    }
   } finally {
-    clearTimeout(to); busy = false; $("#next").disabled = false; $("#next").classList.remove("loading");
+    busy = false; $("#next").disabled = false; $("#next").classList.remove("loading");
+  }
+  if (outcome === "dup") { markSent(S.phone); showSuccess(); }
+  else if (outcome === "ok") { markSent(S.phone); trackLead(); showSuccess(); }   // faqat muvaffaqiyatli yuborilgandan keyin
+  else {
+    console.error("Yuborish xatosi:", lastErr);
+    const base = lastErr === "timeout" ? "Server javob bermadi. Internetni tekshirib, qayta urinib ko‘ring." : "Arizani yuborib bo‘lmadi. Birozdan so‘ng qayta urinib ko‘ring.";
+    showAlert(CONFIG.DEBUG_MODE ? base + " [" + lastErr + "]" : base);
   }
 }
 $("#form").addEventListener("submit", e => {
